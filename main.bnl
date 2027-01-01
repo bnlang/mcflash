@@ -1,0 +1,170 @@
+// mcflash: writes a program to a microcontroller board through its bootloader, over the
+// board's USB serial port. bnl runs it for `bnl run --target CHIP` when the chip's package
+// names it in [tools]; it works on its own too:
+//
+//     mcflash ports
+//     mcflash write --chip atmega328p blink.bin            (the board is found by its USB device)
+//     mcflash write --chip atmega328p --port COM4 blink.bin
+//     mcflash write --chip esp32c3 --address 0x0 hello.bin
+
+import core.text
+import std.process
+import std.fs
+import std.serial
+import app.chips
+import app.chips { findChip }
+import app.link { choosePort, portList }
+import app.stk500
+import app.esp
+
+const VERSION = "mcflash 0.1.0"
+
+const USAGE = "mcflash: writes a program to a microcontroller board through its bootloader
+
+usage:
+  mcflash ports                                 the serial ports, and the boards mcflash knows
+  mcflash chips                                 the chips mcflash can write
+  mcflash write --chip NAME [options] FILE      write FILE (the program's .bin) to the board
+
+options for write:
+  --port NAME     the board's serial port: COM4, /dev/ttyUSB0 (default: auto, the one board
+                  mcflash finds by its USB device)
+  --speed N       the bootloader's bits per second (default: the chip's)
+  --address A     where in the flash the program goes (ESP32 chips; default: 0x0)
+"
+
+function main(): i32 {
+    let args = process.args()
+    var command = ""
+    var chipName = ""
+    var portName = "auto"
+    var speed: u32 = 0
+    var address: u32 = 0
+    var file = ""
+    var i: usize = 1
+    while i < args.len() {
+        let a = args.at(i)
+        let hasValue = i + 1 < args.len()
+        if a == "--help" || a == "-h" {
+            print(USAGE)
+            return 0
+        } else if a == "--version" {
+            println(VERSION)
+            return 0
+        } else if a == "--chip" || a == "--port" || a == "--speed" || a == "--address" {
+            if !hasValue { return usage("{a} needs a value") }
+            i += 1
+            let v = args.at(i)
+            if a == "--chip" {
+                chipName = v
+            } else if a == "--port" {
+                portName = v
+            } else if a == "--address" {
+                address = parseAddress(v) or { return usage("--address needs a number, e.g. --address 0x10000") }
+            } else {
+                let n = text.parseInt(v) or { return usage("--speed needs a number, e.g. --speed 57600") }
+                if n <= 0 || n > 0xFFFFFFFF { return usage("--speed needs a number, e.g. --speed 57600") }
+                speed = n as u32
+            }
+        } else if text.startsWith(a, "-") {
+            return usage("unknown option {a}")
+        } else if command.len() == 0 {
+            command = a
+        } else if file.len() == 0 {
+            file = a
+        } else {
+            return usage("more than one file given")
+        }
+        i += 1
+    }
+    if command == "ports" { return ports() }
+    if command == "chips" { return listChips() }
+    if command == "write" {
+        if chipName.len() == 0 { return usage("mcflash write needs the chip: --chip atmega328p (see `mcflash chips`)") }
+        if file.len() == 0 { return usage("mcflash write needs the program's file") }
+        return write(chipName, portName, speed, address, file)
+    }
+    if command.len() == 0 { return usage("no command given") }
+    return usage("unknown command {command}")
+}
+
+function usage(message: &str): i32 {
+    eprint("mcflash: {message}\n\n{USAGE}")
+    return 2
+}
+
+function fail(message: &str): i32 {
+    eprintln("mcflash: {message}")
+    return 1
+}
+
+function ports(): i32 {
+    let list = serial.ports()
+    if list.isEmpty() {
+        println("no serial ports")
+        return 0
+    }
+    print(portList(list.items()).text())
+    return 0
+}
+
+function listChips(): i32 {
+    for c in chips.chips() { println("  {c.name}  ({c.boards})") }
+    return 0
+}
+
+function write(chipName: &str, portName: &str, speed: u32, address: u32, file: &str): i32 {
+    let chip = findChip(chipName) or {
+        return fail("mcflash does not know the chip {chipName} (see `mcflash chips`)")
+    }
+    let program = fs.readBytes(file) or err { return fail("cannot read {file}: {err}") }
+    var problem = string.new()
+    var name = choosePort(portName, &chip, &mut problem)
+    if !problem.isEmpty() { return fail(problem.text()) }
+    let rate = if speed > 0 { speed } else { chip.speed }
+    var port = serial.open(name.text(), rate) or err { return fail("{err}") }
+    println("{chip.name} on {name.text()}")
+    let ownUsb = usbVendor(name.text()) == 0x303A // the chip's own USB (Espressif's ID)
+    let done = match chip.protocol {
+        .Stk500 => stk500.write(&mut port, &chip, program.items()),
+        .Esp => esp.write(&mut port, &chip, program.items(), address, ownUsb),
+    }
+    done or err {
+        println("")
+        return fail("{err}")
+    }
+    return 0
+}
+
+// The USB vendor ID of the port `name`, or 0.
+function usbVendor(name: &str): u16 {
+    for p in serial.ports() {
+        if p.name.text() == name { return p.vendor }
+    }
+    return 0
+}
+
+// A number, decimal or hex (0x...).
+function parseAddress(t: &str): u32? {
+    if text.startsWith(t, "0x") || text.startsWith(t, "0X") {
+        if t.len() == 2 || t.len() > 10 { return null }
+        var n: u32 = 0
+        for b in t.bytes()[2..] {
+            var d: u32 = 0
+            if b >= '0' as u8 && b <= '9' as u8 {
+                d = (b - '0' as u8) as u32
+            } else if b >= 'a' as u8 && b <= 'f' as u8 {
+                d = (b - 'a' as u8 + 10) as u32
+            } else if b >= 'A' as u8 && b <= 'F' as u8 {
+                d = (b - 'A' as u8 + 10) as u32
+            } else {
+                return null
+            }
+            n = n << 4 | d
+        }
+        return n
+    }
+    let n = text.parseInt(t) or { return null }
+    if n < 0 || n > 0xFFFFFFFF { return null }
+    return n as u32
+}

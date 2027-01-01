@@ -1,0 +1,254 @@
+// The ROM loader of the ESP32 chips: what they start when GPIO9 (ESP32-C3; GPIO0 on others)
+// is low as they come out of reset. Commands and answers are SLIP frames (0xC0 at each end;
+// 0xC0 and 0xDB inside as 0xDB 0xDC and 0xDB 0xDD).
+//
+//   a command: 0x00, the command, the data's size (2 bytes), a checksum (4 bytes), the data
+//   an answer: 0x01, the command, the size, a value (4 bytes), data ending in the status bytes
+//              (4, or 2 on some ROMs; the first 0: done, else the second says why not)
+//
+// Boards reach reset (EN) and the boot pin through the serial port's RTS and DTR: a USB serial
+// chip with two transistors, or the chip's own USB (USB-Serial/JTAG), each in its own way.
+// Numbers are little-endian.
+
+import core.bytes
+import core.encoding { toHex }
+import core.crypto.md5
+import std.serial { Port }
+import std.time
+import app.chips { Chip }
+import app.link { send }
+
+const SYNC: u8 = 0x08
+const FLASH_BEGIN: u8 = 0x02
+const FLASH_DATA: u8 = 0x03
+const READ_REG: u8 = 0x0A
+const SPI_SET_PARAMS: u8 = 0x0B
+const SPI_ATTACH: u8 = 0x0D
+const SPI_FLASH_MD5: u8 = 0x13
+const GET_SECURITY_INFO: u8 = 0x14
+
+const CHIP_MAGIC: u32 = 0x40001000 // a register whose value tells the chips apart
+
+// Writes `program` to the flash at `address`, checks it (MD5) and restarts the chip, which then
+// runs it. `ownUsb`: the board's port is the chip's own USB (USB-Serial/JTAG).
+public function write(port: &mut Port, chip: &Chip, program: &[]u8, address: u32, ownUsb: bool): ! {
+    if address as u64 + program.len() as u64 > chip.flashSize as u64 {
+        return error("the program ({program.len()} bytes at {address}) does not fit in the {chip.name}'s flash")
+    }
+    var loader = Loader { port, buffer: List.new() }
+    loader.start(ownUsb)?
+    loader.checkChip(chip)?
+    var attach: [8]u8 = [0; 8]
+    loader.command(SPI_ATTACH, &attach[..], 0, 3000)?
+    var params: List[u8] = List.new()
+    for v in [0u32, chip.flashSize, 0x10000, 0x1000, 0x100, 0xFFFF] { bytes.pushU32Le(&mut params, v) } // id, size, block, sector, page, status mask
+    loader.command(SPI_SET_PARAMS, params.items(), 0, 3000)?
+
+    let block = chip.pageSize as usize
+    let count = (program.len() + block - 1) / block
+    var begin: List[u8] = List.new()
+    for v in [program.len() as u32, count as u32, block as u32, address, 0] { bytes.pushU32Le(&mut begin, v) } // erase size, blocks, block size, address, not encrypted
+    print("erasing")
+    loader.command(FLASH_BEGIN, begin.items(), 0, 30000)?
+    println(" done")
+    print("writing {program.len()} bytes")
+    for n in 0..count {
+        var data: List[u8] = List.new()
+        for v in [block as u32, n as u32, 0, 0] { bytes.pushU32Le(&mut data, v) }
+        let start = data.len()
+        for k in 0..block {
+            let at = n * block + k
+            data.push(if at < program.len() { program[at] } else { 0xFF })
+        }
+        loader.command(FLASH_DATA, data.items(), checksum(&data.items()[start..]), 5000)?
+        print(".")
+    }
+    println(" done")
+    print("checking")
+    var md5Ask: List[u8] = List.new()
+    for v in [address, program.len() as u32, 0, 0] { bytes.pushU32Le(&mut md5Ask, v) }
+    let answer = loader.command(SPI_FLASH_MD5, md5Ask.items(), 0, 10000)?
+    let digest = md5.hash(program)
+    var wanted = toHex(&digest[..])
+    if answer.data.len() < 32 || !sameText(&answer.data[0..32], wanted.bytes()) {
+        println("")
+        return error("the flash's MD5 differs from the program's: the write did not take")
+    }
+    println(" ok")
+    restart(loader.port, ownUsb)?
+}
+
+struct Answer {
+    value: u32
+    data: List[u8] // without the status bytes
+}
+
+struct Loader {
+    port: &mut Port
+    buffer: List[u8] // what came but is not a whole frame yet
+
+    // Puts the chip in its ROM loader and syncs with it (the loader also settles on the speed
+    // then).
+    function start(mut self, ownUsb: bool): ! {
+        for attempt in 0..4 {
+            if ownUsb { self.resetOwnUsb()? } else { self.resetClassic()? }
+            self.port.clearInput()?
+            self.buffer.clear()
+            var request: List[u8] = List.new()
+            request.pushAll(&[0x07, 0x07, 0x12, 0x20])
+            for k in 0..32 { request.push(0x55) }
+            for tries in 0..6 {
+                let answered = match self.command(SYNC, request.items(), 0, 100) {
+                    .Ok(a) => true,
+                    .Error(e) => false,
+                }
+                if answered {
+                    time.sleep(50) // it answers the sync several times: drop the rest
+                    self.port.clearInput()?
+                    self.buffer.clear()
+                    return
+                }
+            }
+        }
+        return error(Error.of(ErrorKind.TimedOut, "the chip's ROM loader does not answer: hold BOOT, press and let go of RESET, let go of BOOT, then try again"))
+    }
+
+    // A USB serial chip: DTR drives the boot pin and RTS drives EN, each through a transistor.
+    function resetClassic(mut self): ! {
+        self.port.setDtr(false)? // boot pin high
+        self.port.setRts(true)?  // EN low: in reset
+        time.sleep(100)
+        self.port.setDtr(true)?  // boot pin low
+        self.port.setRts(false)? // out of reset, into the loader
+        time.sleep(50)
+        self.port.setDtr(false)?
+    }
+
+    // The chip's own USB: its reset and boot pin follow RTS and DTR as the chip sees them.
+    function resetOwnUsb(mut self): ! {
+        self.port.setRts(false)?
+        self.port.setDtr(false)?
+        time.sleep(100)
+        self.port.setDtr(true)?  // boot pin low
+        self.port.setRts(false)?
+        time.sleep(100)
+        self.port.setRts(true)?  // reset
+        self.port.setDtr(false)?
+        self.port.setRts(true)?
+        time.sleep(100)
+        self.port.setDtr(false)?
+        self.port.setRts(false)? // out of reset, into the loader
+        time.sleep(100) // the USB port goes away and comes back while the chip restarts
+    }
+
+    // Whether the chip is `chip`: its ROM's chip ID (newer ROMs), else the magic register
+    // (the ESP32-C3's values).
+    function checkChip(mut self, chip: &Chip): ! {
+        match self.command(GET_SECURITY_INFO, &[], 0, 1000) {
+            .Ok(info) => {
+                if info.data.len() >= 16 {
+                    let id = bytes.u32Le(info.data.items(), 12)
+                    if id == chip.chipId { return }
+                    return error("the board's chip is not an {chip.name} (its ROM says chip {id}): give the right --chip")
+                }
+            },
+            .Error(e) => {}, // an older ROM: no such command
+        }
+        var register: List[u8] = List.new()
+        bytes.pushU32Le(&mut register, CHIP_MAGIC)
+        let magic = self.command(READ_REG, register.items(), 0, 1000)?.value
+        for known in [0x6921506Fu32, 0x1B31506F, 0x4881606F, 0x4361606F] {
+            if magic == known { return }
+        }
+        return error("the board's chip is not an {chip.name} (its magic number is {magic})")
+    }
+
+    // Sends a command and waits `millis` for its answer.
+    function command(mut self, kind: u8, data: &[]u8, sum: u32, millis: u32): Answer! {
+        var frame: List[u8] = List.new()
+        frame.push(0x00)
+        frame.push(kind)
+        bytes.pushU16Le(&mut frame, data.len() as u16)
+        bytes.pushU32Le(&mut frame, sum)
+        frame.pushAll(data)
+        var out: List[u8] = List.new()
+        out.push(0xC0)
+        for b in frame {
+            if b == 0xC0 { out.pushAll(&[0xDB, 0xDC]) } else if b == 0xDB { out.pushAll(&[0xDB, 0xDD]) } else { out.push(b) }
+        }
+        out.push(0xC0)
+        send(self.port, out.items())?
+        let start = time.now()
+        for {
+            let left = millis as i64 - start.elapsedMillis()
+            if left <= 0 { return error(Error.of(ErrorKind.TimedOut, "no answer from the ROM loader")) }
+            let answer = self.frame(left as u32)?
+            if answer.len() < 8 || answer.items()[0] != 0x01 || answer.items()[1] != kind { continue } // another command's answer
+            let size = bytes.u16Le(answer.items(), 2) as usize
+            if answer.len() < 8 + size || size < 2 { return error("a broken answer from the ROM loader") }
+            let body = &answer.items()[8..8 + size]
+            let status = if size >= 4 { size - 4 } else { size - 2 }
+            if body[status] != 0 { return error("the ROM loader refused the command {kind}: error {body[status + 1]}") }
+            var rest: List[u8] = List.new()
+            rest.pushAll(&body[0..status])
+            return Answer { value: bytes.u32Le(answer.items(), 4), data: rest }
+        }
+    }
+
+    // The next frame, without its SLIP escapes.
+    function frame(mut self, millis: u32): List[u8]! {
+        self.port.setTimeout(millis)
+        for {
+            if let start = bytes.indexOf(self.buffer.items(), 0xC0) {
+                if let length = bytes.indexOf(&self.buffer.items()[start + 1..], 0xC0) {
+                    let end = start + 1 + length
+                    var out: List[u8] = List.new()
+                    var escaped = false
+                    for b in self.buffer.items()[start + 1..end] {
+                        if escaped {
+                            out.push(if b == 0xDC { 0xC0 } else if b == 0xDD { 0xDB } else { b })
+                            escaped = false
+                        } else if b == 0xDB {
+                            escaped = true
+                        } else {
+                            out.push(b)
+                        }
+                    }
+                    var left: List[u8] = List.new()
+                    left.pushAll(&self.buffer.items()[end..])
+                    self.buffer = left
+                    if out.isEmpty() { continue } // two 0xC0 in a row: between frames
+                    return out
+                }
+            }
+            var piece: [256]u8 = [0; 256]
+            let n = self.port.read(&mut piece[..])?
+            self.buffer.pushAll(&piece[0..n])
+        }
+    }
+}
+
+// The checksum of FLASH_DATA: 0xEF, XOR each byte.
+function checksum(data: &[]u8): u32 {
+    var sum: u8 = 0xEF
+    for b in data { sum = sum ^ b }
+    return sum as u32
+}
+
+// Whether `a` (ASCII hex, as the ROM gives the MD5) is `b`, small or capital letters alike.
+function sameText(a: &[]u8, b: &[]u8): bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = if a[i] >= 'A' as u8 && a[i] <= 'F' as u8 { a[i] + 32 } else { a[i] }
+        if x != b[i] { return false }
+    }
+    return true
+}
+
+// RTS on, then off: EN low and high again; the boot pin stays high, so the program starts.
+function restart(port: &mut Port, ownUsb: bool): ! {
+    port.setDtr(false)?
+    port.setRts(true)?
+    time.sleep(if ownUsb { 200 } else { 100 })
+    port.setRts(false)?
+}

@@ -1,0 +1,70 @@
+// The board's serial port: finding it, and reading exactly what a bootloader answers.
+
+import core.text
+import std.serial
+import std.serial { Port, PortInfo }
+import app.chips { Chip, findUsb, familyOf }
+
+// The port to use for `chip`: `given` itself, or for "auto" the one port whose USB device is
+// one its boards use. Sets `error` when there is none or more than one.
+public function choosePort(given: &str, chip: &Chip, error: &mut string): string {
+    if given != "auto" && given.len() > 0 { return string.from(given) }
+    let family = familyOf(chip)
+    var found: List[string] = List.new()
+    var all = serial.ports()
+    for p in all {
+        if let d = findUsb(p.vendor, p.product) {
+            if text.contains(d.families, family) { found.push(string.from(p.name.text())) }
+        }
+    }
+    if found.len() == 1 { return found.items()[0].copy() }
+    if found.isEmpty() {
+        error.push("no {chip.name} board found (on a USB port mcflash knows)")
+        if all.isEmpty() {
+            error.push("; there are no serial ports: is the board plugged in? (a USB cable for charging only has no data wires)")
+        } else {
+            error.push("; give its port with --port. The ports:\n{portList(all.items()).text()}")
+        }
+    } else {
+        error.push("more than one board could be the {chip.name}: give its port with --port. The ports:\n{portList(all.items()).text()}")
+    }
+    return string.new()
+}
+
+// The ports, one per line: "  COM4  1a86:7523  USB-SERIAL CH340".
+public function portList(ports: &[]PortInfo): string {
+    var out = string.new()
+    for p in ports {
+        out.push("  {p.name.text()}")
+        if p.isUsb() { out.push("  {hex4(p.vendor).text()}:{hex4(p.product).text()}") }
+        if !p.description.isEmpty() { out.push("  {p.description.text()}") }
+        if let d = findUsb(p.vendor, p.product) { out.push("  ({d.name})") }
+        out.push("\n")
+    }
+    return out
+}
+
+public function hex4(n: u16): string {
+    let digits = "0123456789abcdef".bytes()
+    var out = string.new()
+    for shift in [12u16, 8, 4, 0] { out.pushByte(digits[((n >> shift) & 15) as usize]) }
+    return out
+}
+
+// Reads exactly `buffer.len()` bytes, each piece within the port's timeout.
+public function readExact(port: &mut Port, buffer: &mut []u8): ! {
+    var done: usize = 0
+    while done < buffer.len() {
+        let n = port.read(&mut buffer[done..])?
+        done += n
+    }
+}
+
+// Writes all of `data` and waits until it is sent.
+public function send(port: &mut Port, data: &[]u8): ! {
+    var done: usize = 0
+    while done < data.len() {
+        done += port.write(&data[done..])?
+    }
+    port.flush()?
+}

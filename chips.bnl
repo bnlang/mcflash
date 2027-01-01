@@ -1,0 +1,79 @@
+// The chips mcflash knows: how each is written, and the USB IDs of the boards it is on (to find
+// the board's port when none is given).
+
+
+public enum Protocol {
+    Stk500, // the Arduino bootloader (Optiboot): STK500 version 1 over the serial port
+    Esp,    // the ESP32 chips' ROM loader
+}
+
+public struct Chip {
+    public name: &str
+    public protocol: Protocol
+    public speed: u32          // the bootloader's bits per second
+    public signature: [3]u8    // AVR: what the chip answers when asked who it is
+    public chipId: u32         // ESP32: the ROM's number for the chip (ESP32-C3: 5)
+    public pageSize: u32       // the flash is written a piece at a time
+    public flashSize: u32      // what the program may use (AVR: the bootloader is after it)
+    public boards: &str        // where it is found, for messages
+}
+
+// USB serial chips and boards: vendor, product, what it is, and the chips it is used with
+// ("avr", "esp").
+public struct UsbDevice {
+    public vendor: u16
+    public product: u16
+    public name: &str
+    public families: &str
+}
+
+// The chips, in the order `mcflash chips` shows them.
+public function chips(): [3]Chip {
+    return [
+        Chip { name: "atmega328p", protocol: Protocol.Stk500, speed: 115200, signature: [0x1E, 0x95, 0x0F], chipId: 0,
+            pageSize: 128, flashSize: 32256, boards: "Arduino Uno, Nano (new bootloader)" },
+        Chip { name: "atmega328", protocol: Protocol.Stk500, speed: 115200, signature: [0x1E, 0x95, 0x14], chipId: 0,
+            pageSize: 128, flashSize: 32256, boards: "boards with a plain ATmega328" },
+        Chip { name: "esp32c3", protocol: Protocol.Esp, speed: 115200, signature: [0, 0, 0], chipId: 5,
+            pageSize: 0x400, flashSize: 0x400000, boards: "ESP32-C3 boards: DevKitM-1, SuperMini, ..." },
+    ]
+}
+
+public function usbDevices(): [10]UsbDevice {
+    return [
+        UsbDevice { vendor: 0x2341, product: 0x0043, name: "Arduino Uno", families: "avr" },
+        UsbDevice { vendor: 0x2341, product: 0x0001, name: "Arduino Uno", families: "avr" },
+        UsbDevice { vendor: 0x2A03, product: 0x0043, name: "Arduino Uno", families: "avr" },
+        UsbDevice { vendor: 0x1A86, product: 0x7523, name: "CH340 USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x1A86, product: 0x7522, name: "CH340K USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x1A86, product: 0x55D4, name: "CH9102 USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x0403, product: 0x6001, name: "FTDI USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x0403, product: 0x6015, name: "FTDI USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x10C4, product: 0xEA60, name: "CP210x USB serial", families: "avr esp" },
+        UsbDevice { vendor: 0x303A, product: 0x1001, name: "ESP32 USB serial", families: "esp" },
+    ]
+}
+
+// The chip called `name`, or null.
+public function findChip(name: &str): Chip? {
+    for c in chips() {
+        if c.name == name { return c }
+    }
+    return null
+}
+
+// The known USB device with these IDs, or null.
+public function findUsb(vendor: u16, product: u16): UsbDevice? {
+    for d in usbDevices() {
+        if d.vendor == vendor && d.product == product { return d }
+    }
+    return null
+}
+
+// The family whose boards a chip's protocol reaches through: "avr", "esp".
+public function familyOf(chip: &Chip): &str {
+    return match chip.protocol {
+        .Stk500 => "avr",
+        .Esp => "esp",
+    }
+}

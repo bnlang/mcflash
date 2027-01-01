@@ -1,0 +1,129 @@
+// The Arduino bootloader (Optiboot, on the Uno and Nano): STK500 version 1 over the serial
+// port. Each command ends with CRC_EOP (0x20); the bootloader answers INSYNC (0x14), what was
+// asked for, then OK (0x10).
+//
+// The board restarts when DTR (and RTS) go off and on again; the bootloader then listens for about a
+// second before it starts the program already there.
+
+import std.serial { Port }
+import std.time
+import app.chips { Chip }
+import app.link { readExact, send }
+
+const EOP: u8 = 0x20
+const INSYNC: u8 = 0x14
+const OK: u8 = 0x10
+const GET_SYNC: u8 = 0x30
+const READ_SIGN: u8 = 0x75
+const ENTER_PROGMODE: u8 = 0x50
+const LEAVE_PROGMODE: u8 = 0x51
+const LOAD_ADDRESS: u8 = 0x55
+const PROG_PAGE: u8 = 0x64
+const READ_PAGE: u8 = 0x74
+
+// Writes `program` to the chip's flash from address 0, then reads it back to check it.
+public function write(port: &mut Port, chip: &Chip, program: &[]u8): ! {
+    if program.len() > chip.flashSize as usize {
+        return error("the program is {program.len()} bytes; the {chip.name} has room for {chip.flashSize}")
+    }
+    restart(port)?
+    sync(port)?
+    let sign = command(port, &[READ_SIGN, EOP], 3)?
+    if sign.len() != 3 || sign.items()[0] != chip.signature[0] || sign.items()[1] != chip.signature[1] || sign.items()[2] != chip.signature[2] {
+        return error("the chip says it is {hex(sign.items()).text()}, not a {chip.name} ({hex(&chip.signature[..]).text()})")
+    }
+    command(port, &[ENTER_PROGMODE, EOP], 0)?
+    let page = chip.pageSize as usize
+    var at: usize = 0
+    print("writing {program.len()} bytes")
+    while at < program.len() {
+        var data: List[u8] = List.new()
+        for k in 0..page { data.push(if at + k < program.len() { program[at + k] } else { 0xFF }) }
+        loadAddress(port, at)?
+        var message: List[u8] = List.new()
+        message.pushAll(&[PROG_PAGE, (page >> 8) as u8, page as u8, 'F' as u8])
+        message.pushAll(data.items())
+        message.push(EOP)
+        command(port, message.items(), 0)?
+        at += page
+        print(".")
+    }
+    println(" done")
+    print("checking")
+    at = 0
+    while at < program.len() {
+        loadAddress(port, at)?
+        let back = command(port, &[READ_PAGE, (page >> 8) as u8, page as u8, 'F' as u8, EOP], page)?
+        for k in 0..page {
+            if at + k >= program.len() { break }
+            if back.items()[k] != program[at + k] {
+                println("")
+                return error("the flash differs from the program at byte {at + k}: it has {back.items()[k]}, not {program[at + k]}")
+            }
+        }
+        at += page
+        print(".")
+    }
+    println(" ok")
+    command(port, &[LEAVE_PROGMODE, EOP], 0)? // the bootloader then starts the program
+}
+
+// DTR and RTS off, then on: the board restarts into its bootloader.
+function restart(port: &mut Port): ! {
+    port.setDtr(false)?
+    port.setRts(false)?
+    time.sleep(250)
+    port.setDtr(true)?
+    port.setRts(true)?
+    time.sleep(50)
+    port.clearInput()?
+}
+
+// Asks until the bootloader answers (it may still be starting, and the first bytes can be
+// lost).
+function sync(port: &mut Port): ! {
+    port.setTimeout(200)
+    for attempt in 0..10 {
+        port.clearInput()?
+        send(port, &[GET_SYNC, EOP])?
+        var answer: [2]u8 = [0; 2]
+        readExact(port, &mut answer[..]) or { continue }
+        if answer[0] == INSYNC && answer[1] == OK {
+            port.setTimeout(1000)
+            return
+        }
+    }
+    return error(Error.of(ErrorKind.TimedOut, "the board's bootloader does not answer: is it an Arduino with its bootloader, at {port.speed()} bits per second (older Nano boards: --speed 57600)?"))
+}
+
+// LOAD_ADDRESS takes the address in words (2 bytes), low byte first.
+function loadAddress(port: &mut Port, at: usize): ! {
+    let word = at / 2
+    command(port, &[LOAD_ADDRESS, word as u8, (word >> 8) as u8, EOP], 0)?
+}
+
+// Sends `message` and reads the answer: INSYNC, `size` bytes (given back), OK.
+function command(port: &mut Port, message: &[]u8, size: usize): List[u8]! {
+    send(port, message)?
+    var first: [1]u8 = [0]
+    readExact(port, &mut first[..]).context("no answer from the bootloader")?
+    if first[0] != INSYNC { return error("the bootloader answered {first[0]}, not INSYNC: out of step") }
+    var data: List[u8] = List.new()
+    for k in 0..size { data.push(0) }
+    readExact(port, data.itemsMut()).context("the bootloader's answer stopped")?
+    var last: [1]u8 = [0]
+    readExact(port, &mut last[..]).context("no answer from the bootloader")?
+    if last[0] != OK { return error("the bootloader answered {last[0]}, not OK") }
+    return data
+}
+
+function hex(data: &[]u8): string {
+    let digits = "0123456789abcdef".bytes()
+    var out = string.new()
+    for i, b in data {
+        if i > 0 { out.push(" ") }
+        out.pushByte(digits[(b >> 4) as usize])
+        out.pushByte(digits[(b & 15) as usize])
+    }
+    return out
+}

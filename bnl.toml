@@ -1,0 +1,5 @@
+[package]
+name = "mcflash"
+version = "0.1.0"
+description = "Writes programs to microcontroller boards through their bootloaders"
+company = "Bnlang"
